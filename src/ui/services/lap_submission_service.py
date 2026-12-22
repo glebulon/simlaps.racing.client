@@ -68,6 +68,14 @@ class LapSubmissionService:
             card.update_status(LapCardStatus.FAILED, "No response from server")
             return
 
+        diagnostic = ""
+        if getattr(result, "http_status", None) is not None:
+            diagnostic = f"HTTP {result.http_status}"
+            if getattr(result, "server_code", None):
+                diagnostic += f", code {result.server_code}"
+            diagnostic += " - "
+        failure_message = f"{diagnostic}{result.message}"
+
         if result.status == SubmissionStatus.SUCCESS:
             log_info(Component.APP, "Lap submitted successfully", lap_time=lap.lap_time_str, track=session.track)
             card.update_status(LapCardStatus.SUBMITTED)
@@ -85,12 +93,14 @@ class LapSubmissionService:
 
         if result.status == SubmissionStatus.INVALID_LAP:
             log_warning(Component.APP, "Lap rejected as invalid", server_message=result.message)
-            card.update_status(LapCardStatus.INVALID, result.message)
+            card.update_status(LapCardStatus.INVALID, failure_message)
             return
 
         if result.status in {
             SubmissionStatus.GAME_NOT_RUNNING,
             SubmissionStatus.SIGNATURE_ERROR,
+            SubmissionStatus.TIMESTAMP_ERROR,
+            SubmissionStatus.UNAUTHORIZED,
             SubmissionStatus.RATE_LIMITED,
             SubmissionStatus.PLAUSIBILITY_FAILED,
             SubmissionStatus.NO_SECRET,
@@ -101,11 +111,11 @@ class LapSubmissionService:
                 status=result.status.value,
                 server_message=result.message,
             )
-            card.update_status(LapCardStatus.FAILED, result.message)
+            card.update_status(LapCardStatus.FAILED, failure_message)
             return
 
         log_error(Component.APP, "Unknown submission error", server_message=result.message)
-        card.update_status(LapCardStatus.FAILED, result.message)
+        card.update_status(LapCardStatus.FAILED, failure_message)
 
     async def post_to_discord(
         self,

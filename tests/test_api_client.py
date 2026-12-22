@@ -85,6 +85,60 @@ class TestSubmitLap:
     @pytest.mark.asyncio
     @patch("src.core.api_client.is_game_running")
     @patch("httpx.AsyncClient.post")
+    async def test_synthetic_submission_requires_diagnostic_build(
+        self, mock_post, mock_game_running, sample_session, sample_lap
+    ):
+        result = await APIClient().submit_lap(sample_session, sample_lap, diagnostic=True)
+
+        assert result.status == SubmissionStatus.ERROR
+        assert "diagnostic build" in result.message
+        mock_game_running.assert_not_called()
+        mock_post.assert_not_called()
+
+    def test_renamed_release_is_not_diagnostic(self, monkeypatch, tmp_path):
+        import sys
+
+        from src.core.api_client import is_diagnostic_build
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "executable", r"C:\test\SimLapsClient-Diagnostic.exe")
+        monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+
+        assert not is_diagnostic_build()
+
+    @pytest.mark.asyncio
+    @patch("src.core.api_client.is_game_running")
+    @patch("httpx.AsyncClient.post")
+    async def test_diagnostic_submission_posts_signed_payload_without_game(
+        self, mock_post, mock_game_running, sample_session, sample_lap, monkeypatch, tmp_path
+    ):
+        import sys
+
+        from src.core.api_client import is_diagnostic_build
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "executable", r"C:\test\SimLapsClient-Diagnostic.exe")
+        (tmp_path / "simlaps-diagnostic.marker").write_text("diagnostic")
+        monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+        assert is_diagnostic_build()
+        mock_response = MagicMock(status_code=201)
+        mock_response.json.return_value = {"id": "diagnostic-lap-1"}
+        mock_post.return_value = mock_response
+
+        result = await APIClient().submit_lap(sample_session, sample_lap, diagnostic=True)
+
+        assert result.status == SubmissionStatus.SUCCESS
+        assert result.http_status == 201
+        assert result.lap_id == "diagnostic-lap-1"
+        mock_game_running.assert_not_called()
+        payload = mock_post.await_args.kwargs["json"]
+        assert payload["userId"] == sample_session.player_id
+        assert payload["time"] == sample_lap.lap_time_ms
+        assert payload["_signature"]
+
+    @pytest.mark.asyncio
+    @patch("src.core.api_client.is_game_running")
+    @patch("httpx.AsyncClient.post")
     async def test_submit_lap_success(self, mock_post, mock_game_running, sample_session, sample_lap):
         """Test successful lap submission."""
         mock_game_running.return_value = GameProcessStatus.RUNNING
@@ -764,14 +818,84 @@ class TestSubmitLapErrorResponses:
         mock_game_running.return_value = GameProcessStatus.RUNNING
         mock_response = MagicMock()
         mock_response.status_code = 401
-        mock_response.content = b"{}"
-        mock_response.json.return_value = {}
+        mock_response.content = b'{"code":"SIGNATURE_INVALID"}'
+        mock_response.json.return_value = {"code": "SIGNATURE_INVALID", "error": "Invalid signature"}
         mock_post.return_value = mock_response
 
         client = APIClient()
         result = await client.submit_lap(sample_session, sample_lap)
 
         assert result.status == SubmissionStatus.SIGNATURE_ERROR
+        assert result.http_status == 401
+        assert result.server_code == "SIGNATURE_INVALID"
+        assert "signing secret" in result.message
+
+    @pytest.mark.asyncio
+    @patch("src.core.api_client.is_game_running")
+    @patch("httpx.AsyncClient.post")
+    async def test_submit_lap_timestamp_expired_is_not_signature_error(
+        self, mock_post, mock_game_running, sample_session, sample_lap
+    ):
+        mock_game_running.return_value = GameProcessStatus.RUNNING
+        mock_response = MagicMock(status_code=401)
+        mock_response.json.return_value = {"code": "TIMESTAMP_EXPIRED", "error": "Request timestamp expired"}
+        mock_post.return_value = mock_response
+
+        result = await APIClient().submit_lap(sample_session, sample_lap)
+
+        assert result.status == SubmissionStatus.TIMESTAMP_ERROR
+        assert result.server_code == "TIMESTAMP_EXPIRED"
+        assert "clock" in result.message
+
+    @pytest.mark.asyncio
+    @patch("src.core.api_client.is_game_running")
+    @patch("httpx.AsyncClient.post")
+    async def test_submit_lap_uncoded_401_does_not_claim_signature_error(
+        self, mock_post, mock_game_running, sample_session, sample_lap
+    ):
+        mock_game_running.return_value = GameProcessStatus.RUNNING
+        mock_response = MagicMock(status_code=401)
+        mock_response.json.return_value = {"error": "Unauthorized"}
+        mock_post.return_value = mock_response
+
+        result = await APIClient().submit_lap(sample_session, sample_lap)
+
+        assert result.status == SubmissionStatus.UNAUTHORIZED
+        assert result.http_status == 401
+        assert result.server_code is None
+
+    @pytest.mark.asyncio
+    @patch("src.core.api_client.is_game_running")
+    @patch("httpx.AsyncClient.post")
+    async def test_submit_lap_401_rejects_unsafe_server_code(
+        self, mock_post, mock_game_running, sample_session, sample_lap
+    ):
+        mock_game_running.return_value = GameProcessStatus.RUNNING
+        mock_response = MagicMock(status_code=401, content=b'{"code":"unsafe"}')
+        mock_response.json.return_value = {"code": "secret\ninjected"}
+        mock_post.return_value = mock_response
+
+        result = await APIClient().submit_lap(sample_session, sample_lap)
+
+        assert result.http_status == 401
+        assert result.server_code is None
+        assert result.status == SubmissionStatus.UNAUTHORIZED
+
+    @pytest.mark.asyncio
+    @patch("src.core.api_client.is_game_running")
+    @patch("httpx.AsyncClient.post")
+    async def test_submit_lap_non_json_400_preserves_http_status(
+        self, mock_post, mock_game_running, sample_session, sample_lap
+    ):
+        mock_game_running.return_value = GameProcessStatus.RUNNING
+        mock_response = MagicMock(status_code=400)
+        mock_response.json.side_effect = ValueError("not JSON")
+        mock_post.return_value = mock_response
+
+        result = await APIClient().submit_lap(sample_session, sample_lap)
+
+        assert result.http_status == 400
+        assert result.status == SubmissionStatus.ERROR
 
     @pytest.mark.asyncio
     @patch("src.core.api_client.is_game_running")

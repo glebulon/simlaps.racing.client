@@ -15,7 +15,7 @@ from typing import Optional
 import flet as ft
 
 from src.core.analyzer import TelemetryAnalyzer
-from src.core.api_client import APIClient
+from src.core.api_client import APIClient, SubmissionStatus, is_diagnostic_build
 from src.core.discord_notifier import DiscordNotifier, create_discord_notifier
 from src.core.log_parser import LogParser
 from src.core.pb_cache import PBCache
@@ -24,6 +24,7 @@ from src.core.telemetry_capture import TelemetryCapture
 from src.core.track_catalog import TRACK_CATALOG
 from src.models import LapData, SessionData, SharedSessionManager
 from src.utils.config import AppConfig, ConfigManager
+from src.utils.helpers import format_lap_time
 from src.utils.structured_logger import (
     Component,
     log_debug,
@@ -389,6 +390,7 @@ class SimLapsApp:
             on_save=self._save_settings,
             on_test_connection=self._test_connection,
             on_test_discord=self._test_discord_webhook,
+            on_live_submit=self._live_submit_test_lap if is_diagnostic_build() else None,
         )
 
         self._history_page = HistoryPage(
@@ -791,6 +793,36 @@ class SimLapsApp:
         """Test connection to server."""
         async with APIClient(server_url=server_url) as test_client:
             return await test_client.test_connection()
+
+    async def _live_submit_test_lap(
+        self, car: str, track: str, time_ms: int, steam_id: str
+    ) -> tuple[bool, str]:
+        """Submit synthetic data only through the diagnostic executable."""
+        session = SessionData(
+            car=car,
+            track=track,
+            player_id=steam_id,
+            session_type="PRACTICE",
+            setup_notes="Synthetic diagnostic lap",
+        )
+        lap = LapData(
+            lap_number=1,
+            physics_lap_number=1,
+            lap_time_ms=time_ms,
+            lap_time_str=format_lap_time(time_ms),
+        )
+        result = await self._api_client.submit_lap(
+            session=session,
+            lap=lap,
+            diagnostic=True,
+        )
+        details = f"HTTP {result.http_status}" if result.http_status is not None else "No HTTP response"
+        if result.server_code:
+            details += f", code {result.server_code}"
+        details += f" - {result.message}"
+        if result.lap_id:
+            details += f" (lap ID: {result.lap_id})"
+        return result.status == SubmissionStatus.SUCCESS, details
 
     async def _cleanup(self):
         """Cleanup resources before exit."""

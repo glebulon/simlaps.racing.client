@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
+from src.core.api_client import SubmissionResult, SubmissionStatus
 from src.ui.app import AppPage, SimLapsApp
 from src.ui.pages.settings import SettingsPage
 from src.utils.config import AppConfig
@@ -132,3 +133,63 @@ def test_opening_settings_reloads_active_config() -> None:
 
     app._settings_page.update_config.assert_called_once_with(app._config)
     app.page.add.assert_called_once_with(app._settings_page)
+
+
+@pytest.mark.asyncio
+async def test_live_submit_button_displays_real_post_response() -> None:
+    submit = AsyncMock(return_value=(False, "HTTP 401, code INVALID_SIGNATURE - Signature verification failed"))
+    page = SettingsPage(config=AppConfig(), on_live_submit=submit)
+    page._live_submit_status.update = MagicMock()
+    page._test_car.value = page._test_car.options[0].key
+    page._test_track.value = "suzuka"
+    page._test_time.value = "2:36.213"
+    page._test_steam_id.value = "76561198321627695"
+
+    await page._submit_test_lap(None)
+
+    submit.assert_awaited_once_with(page._test_car.value, "suzuka", 156213, "76561198321627695")
+    assert page._live_submit_status.value == "HTTP 401, code INVALID_SIGNATURE - Signature verification failed"
+
+
+@pytest.mark.asyncio
+async def test_live_submit_rejects_invalid_time_without_posting() -> None:
+    submit = AsyncMock()
+    page = SettingsPage(config=AppConfig(), on_live_submit=submit)
+    page._live_submit_status.update = MagicMock()
+    page._test_car.value = page._test_car.options[0].key
+    page._test_track.value = "suzuka"
+    page._test_time.value = "nonsense"
+    page._test_steam_id.value = "76561198321627695"
+
+    await page._submit_test_lap(None)
+
+    submit.assert_not_awaited()
+    assert "M:SS.mmm" in page._live_submit_status.value
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_live_submit_builds_synthetic_lap() -> None:
+    app = SimLapsApp.__new__(SimLapsApp)
+    app._api_client = MagicMock()
+    app._api_client.submit_lap = AsyncMock(
+        return_value=SubmissionResult(
+            status=SubmissionStatus.SIGNATURE_ERROR,
+            message="Signature verification failed",
+            http_status=401,
+            server_code="INVALID_SIGNATURE",
+        )
+    )
+
+    success, message = await app._live_submit_test_lap(
+        "ks_honda_nsx_r", "suzuka", 156213, "76561198321627695"
+    )
+
+    assert success is False
+    assert message == "HTTP 401, code INVALID_SIGNATURE - Signature verification failed"
+    kwargs = app._api_client.submit_lap.await_args.kwargs
+    assert kwargs["diagnostic"] is True
+    assert kwargs["session"].car == "ks_honda_nsx_r"
+    assert kwargs["session"].track == "suzuka"
+    assert kwargs["session"].player_id == "76561198321627695"
+    assert kwargs["lap"].lap_time_ms == 156213
+    assert kwargs["session"].setup_notes == "Synthetic diagnostic lap"

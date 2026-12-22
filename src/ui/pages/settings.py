@@ -4,13 +4,18 @@ Settings Page - Configuration options.
 Simplified: No API key required (uses signed payloads).
 """
 
+import re
 from dataclasses import replace
 from typing import Callable, Optional
 
 import flet as ft
+from acevo.catalogs.cars import _load_catalog
 
 from ...core.discord_notifier import DiscordNotifier
+from ...core.security import get_steam_user
+from ...core.track_catalog import TRACK_CATALOG
 from ...utils.config import DEFAULT_SERVER_URL, AppConfig
+from ...utils.helpers import format_car_name
 from ...utils.structured_logger import Component, log_exception
 from ..components.feedback import show_snackbar
 from ..components.mount_safe import mounted_page, safe_update
@@ -31,12 +36,15 @@ class SettingsPage(ft.Container):
         on_save: Optional[Callable[[AppConfig], None]] = None,
         on_test_connection: Optional[Callable] = None,
         on_test_discord: Optional[Callable] = None,
+        on_live_submit: Optional[Callable] = None,
     ):
         self.config = config
         self.on_back = on_back
         self.on_save = on_save
         self.on_test_connection = on_test_connection
         self.on_test_discord = on_test_discord
+        self.on_live_submit = on_live_submit
+        self._live_submit_in_progress = False
 
         # Form fields
         self._server_url_field = ft.TextField(
@@ -112,6 +120,29 @@ class SettingsPage(ft.Container):
             size=12,
             color="#888888",
         )
+        self._live_submit_status = ft.Text("", size=12, color="#888888", selectable=True)
+        if self.on_live_submit:
+            self._test_car = ft.Dropdown(
+                label="Car",
+                options=[
+                    ft.DropdownOption(key=car, text=format_car_name(car))
+                    for car in sorted(_load_catalog())
+                ],
+                enable_filter=True,
+            )
+            self._test_track = ft.Dropdown(
+                label="Track",
+                options=[
+                    ft.DropdownOption(key=track, text=data["name"])
+                    for track, data in sorted(TRACK_CATALOG.items())
+                ],
+                enable_filter=True,
+            )
+            self._test_time = ft.TextField(label="Lap time (M:SS.mmm)", hint_text="2:36.213")
+            self._test_steam_id = ft.TextField(
+                label="Steam ID (64-bit)",
+                value=get_steam_user()[0] or "",
+            )
 
         super().__init__(
             content=self._build_content(),
@@ -146,7 +177,7 @@ class SettingsPage(ft.Container):
                 ft.Row(
                     controls=[
                         ft.OutlinedButton(
-                            "Test Connection",
+                            "Check Connectivity",
                             icon=ft.Icons.WIFI,
                             on_click=self._test_connection,
                             style=ft.ButtonStyle(
@@ -157,6 +188,26 @@ class SettingsPage(ft.Container):
                         self._connection_status,
                     ],
                     spacing=16,
+                ),
+                *(
+                    [
+                        ft.Text(
+                            "Synthetic lap: real signed POST to saved server. May create a database record.",
+                            size=12,
+                            color="#ffb86b",
+                        ),
+                        self._test_car,
+                        self._test_track,
+                        self._test_time,
+                        self._test_steam_id,
+                        ft.OutlinedButton(
+                            "Submit Test Lap (live)",
+                            on_click=self._submit_test_lap,
+                        ),
+                        self._live_submit_status,
+                    ]
+                    if self.on_live_submit
+                    else []
                 ),
             ],
         )
@@ -341,6 +392,46 @@ class SettingsPage(ft.Container):
                 self._connection_status.color = "#ff6b6b"
             safe_update(self._connection_status)
 
+    async def _submit_test_lap(self, e):
+        """Validate a synthetic lap before requesting a live submission."""
+        if self._live_submit_in_progress or not self.on_live_submit:
+            return
+        match = re.fullmatch(r"(?:(\d+):)?([0-5]?\d)\.(\d{3})", (self._test_time.value or "").strip())
+        time_ms = (
+            (int(match.group(1) or 0) * 60 + int(match.group(2))) * 1000 + int(match.group(3))
+            if match
+            else 0
+        )
+        if (
+            not self._test_car.value
+            or not self._test_track.value
+            or time_ms <= 0
+            or not re.fullmatch(r"\d{17}", (self._test_steam_id.value or "").strip())
+        ):
+            self._live_submit_status.value = "Choose car/track, enter M:SS.mmm and a 17-digit Steam ID."
+            self._live_submit_status.color = "#ff6b6b"
+            safe_update(self._live_submit_status)
+            return
+        self._live_submit_in_progress = True
+        self._live_submit_status.value = "Submitting..."
+        safe_update(self._live_submit_status)
+        try:
+            success, message = await self.on_live_submit(
+                self._test_car.value,
+                self._test_track.value,
+                time_ms,
+                self._test_steam_id.value.strip(),
+            )
+            self._live_submit_status.value = message
+            self._live_submit_status.color = "#51cf66" if success else "#ff6b6b"
+        except Exception as exc:
+            log_exception(Component.UI, "Live submission failed", exc)
+            self._live_submit_status.value = f"Submission error: {exc}"
+            self._live_submit_status.color = "#ff6b6b"
+        finally:
+            self._live_submit_in_progress = False
+            safe_update(self._live_submit_status)
+
     async def _test_discord_webhook(self, e):
         """Test Discord webhook connection."""
         webhook_url = self._discord_webhook_field.value.strip()
@@ -473,6 +564,7 @@ class SettingsPage(ft.Container):
 
         # Connection-test feedback belongs to the abandoned form state too.
         self._connection_status.value = ""
+        self._live_submit_status.value = ""
         self._discord_test_status.value = ""
 
         # Settings may be refreshed immediately before it is mounted. The

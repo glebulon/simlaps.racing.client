@@ -352,8 +352,18 @@ def obfuscate_source():
                 print(f"  Simple PyArmor also failed: {result.stderr}")
                 return False
 
-    # Verify obfuscated output
+    # Keep the package layout intact so PyInstaller imports these modules as
+    # src.core.*, not as unrelated top-level api_client/security modules.
     if OBFUSCATED_DIR.exists():
+        staged_src = OBFUSCATED_DIR / "src"
+        shutil.copytree(
+            REPO_ROOT / "src",
+            staged_src,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        for name in ("api_client.py", "security.py"):
+            shutil.copy2(OBFUSCATED_DIR / name, staged_src / "core" / name)
         print(f"  Obfuscation complete: {OBFUSCATED_DIR}/")
         return True
     else:
@@ -361,15 +371,17 @@ def obfuscate_source():
         return False
 
 
-def build_executable():
+def build_executable(*, diagnostic: bool = False):
     """Build the executable with PyInstaller."""
     print("Building executable with PyInstaller...")
 
     pyinstaller_exe = get_venv_executable("pyinstaller")
 
-    # Use obfuscated source if available
+    # Use the staged package as the entry point, otherwise PyInstaller's
+    # project-root search path wins over --paths and bundles plain modules.
     src_dir = REPO_ROOT
-    entry = ENTRY_POINT
+    staged_entry = OBFUSCATED_DIR / "src" / "main.py"
+    entry = staged_entry if staged_entry.is_file() else ENTRY_POINT
 
     print(f"  Using source: {src_dir}")
 
@@ -383,6 +395,11 @@ def build_executable():
         "--clean",
         "--noconfirm",
     ]
+    if diagnostic:
+        marker = BUILD_DIR / "simlaps-diagnostic.marker"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("diagnostic", encoding="ascii")
+        cmd.extend(["--add-data", f"{marker};."])
 
     # Add icon if exists
     if os.path.exists(ICON_PATH):
@@ -491,7 +508,7 @@ def build_executable():
     )
 
     # Add obfuscated src directory first so it shadows the plain sources.
-    if OBFUSCATED_DIR.exists():
+    if staged_entry.is_file():
         cmd.extend(["--paths", str(OBFUSCATED_DIR)])
 
     # Add the source and artifact paths so imports and outputs remain rooted

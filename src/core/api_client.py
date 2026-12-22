@@ -5,6 +5,9 @@ Handles lap time submissions with signed payloads for anti-cheat.
 No API key required - uses embedded app secret for signing.
 """
 
+import os
+import re
+import sys
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Optional
@@ -33,6 +36,8 @@ class SubmissionStatus(Enum):
     ERROR = "error"
     INVALID_LAP = "invalid_lap"
     SIGNATURE_ERROR = "signature_error"
+    TIMESTAMP_ERROR = "timestamp_error"
+    UNAUTHORIZED = "unauthorized"
     REPLAY_REJECTED = "replay_rejected"
     RATE_LIMITED = "rate_limited"
     GAME_NOT_RUNNING = "game_not_running"
@@ -48,6 +53,22 @@ class SubmissionResult:
     status: SubmissionStatus
     message: str
     lap_id: Optional[str] = None
+    http_status: Optional[int] = None
+    server_code: Optional[str] = None
+
+
+def is_diagnostic_build() -> bool:
+    """Only a separately packaged diagnostic executable can bypass game detection."""
+    extraction_dir = getattr(sys, "_MEIPASS", None)
+    return bool(
+        getattr(sys, "frozen", False)
+        and os.path.basename(sys.executable).lower() in (
+            "simlapsclient-diagnostic.exe",
+            "simlapsclient-diagnostic-status.exe",
+        )
+        and extraction_dir
+        and os.path.isfile(os.path.join(extraction_dir, "simlaps-diagnostic.marker"))
+    )
 
 
 class APIClient:
@@ -110,6 +131,7 @@ class APIClient:
         lap: LapData,
         user_id: Optional[str] = None,
         submit_invalid: bool = False,
+        diagnostic: bool = False,
     ) -> SubmissionResult:
         """Submit a completed lap to the server."""
         log_debug(
@@ -132,6 +154,12 @@ class APIClient:
                 message="APP_SECRET not configured — running in offline mode",
             )
 
+        if diagnostic and not is_diagnostic_build():
+            return SubmissionResult(
+                status=SubmissionStatus.ERROR,
+                message="Synthetic submissions are only available in the diagnostic build",
+            )
+
         # The parser's completed-lap verdict is authoritative. Graphics SHM
         # cannot distinguish contact from track cuts and must not override it.
         effective_is_valid = lap.is_valid
@@ -142,17 +170,20 @@ class APIClient:
         )
 
         # Fail closed when process detection is unavailable or ACE is stopped.
-        game_status = is_game_running()
-        log_debug(Component.API, "Game running check", game_status=game_status)
-        if game_status != GameProcessStatus.RUNNING:
-            log_warning(
-                Component.API,
-                "Rejected: Game not running or detection uncertain",
-            )
-            return SubmissionResult(
-                status=SubmissionStatus.GAME_NOT_RUNNING,
-                message="Game must be running to submit laps",
-            )
+        if not diagnostic:
+            game_status = is_game_running()
+            log_debug(Component.API, "Game running check", game_status=game_status)
+            if game_status != GameProcessStatus.RUNNING:
+                log_warning(
+                    Component.API,
+                    "Rejected: Game not running or detection uncertain",
+                )
+                return SubmissionResult(
+                    status=SubmissionStatus.GAME_NOT_RUNNING,
+                    message="Game must be running to submit laps",
+                )
+        else:
+            log_warning(Component.API, "Submitting synthetic diagnostic lap")
 
         submission_fallbacks = self._session_manager.get_submission_fallbacks(
             session.session_id,
@@ -204,7 +235,25 @@ class APIClient:
         transport_result = await self._send_submission(signed_payload)
         if isinstance(transport_result, SubmissionResult):
             return transport_result
-        return self._map_submission_response(transport_result, signed_payload)
+        result = self._map_submission_response(transport_result, signed_payload)
+        result.http_status = transport_result.status_code
+        if transport_result.status_code >= 400:
+            try:
+                error_data = transport_result.json()
+            except (ValueError, KeyError, TypeError):
+                error_data = {}
+            if isinstance(error_data, dict):
+                code = error_data.get("code")
+                if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", code):
+                    result.server_code = code
+        log_info(
+            Component.API,
+            "Lap submission HTTP result",
+            http_status=result.http_status,
+            server_code=result.server_code,
+            submission_status=result.status.value,
+        )
+        return result
 
     def _validate_submission_preflight(
         self,
@@ -425,6 +474,11 @@ class APIClient:
         signed_payload: Dict[str, Any],
     ) -> SubmissionResult:
         """Map an HTTP response to the stable public result contract."""
+        try:
+            parsed = response.json()
+            error_data = parsed if isinstance(parsed, dict) else {}
+        except (ValueError, KeyError, TypeError):
+            error_data = {}
         log_debug(
             Component.API,
             "Response status",
@@ -432,33 +486,52 @@ class APIClient:
         )
 
         if response.status_code == 201:
-            data = response.json()
-            log_info(Component.API, "SUCCESS", lap_id=data.get("id"))
+            log_info(Component.API, "SUCCESS", lap_id=error_data.get("id"))
             return SubmissionResult(
                 status=SubmissionStatus.SUCCESS,
                 message="Lap submitted successfully",
-                lap_id=data.get("id"),
+                lap_id=error_data.get("id"),
             )
         if response.status_code == 401:
-            try:
-                error_data = response.json() if response.content else {}
-            except (ValueError, KeyError, TypeError):
-                error_data = {}
+            code = error_data.get("code")
             log_warning(
                 Component.API,
-                "401 signature error",
-                server_code=(error_data.get("code") if isinstance(error_data, dict) else None),
-                server_error=(error_data.get("error") if isinstance(error_data, dict) else None),
-                error_data=error_data,
+                "401 submission rejected",
+                status_code=response.status_code,
+                server_code=code if code in (
+                    "SIGNATURE_INVALID", "TIMESTAMP_EXPIRED", "SIGNED_PAYLOAD_REQUIRED",
+                    "API_KEY_REQUIRED", "API_KEY_INVALID",
+                ) else None,
             )
+            if code == "SIGNATURE_INVALID":
+                return SubmissionResult(
+                    status=SubmissionStatus.SIGNATURE_ERROR,
+                    message="Invalid signature - check client signing secret and build",
+                )
+            if code == "TIMESTAMP_EXPIRED":
+                return SubmissionResult(
+                    status=SubmissionStatus.TIMESTAMP_ERROR,
+                    message="Request timestamp expired - check system clock and connection delay",
+                )
+            if code == "SIGNED_PAYLOAD_REQUIRED":
+                return SubmissionResult(
+                    status=SubmissionStatus.UNAUTHORIZED,
+                    message="Signed payload missing or incomplete - update the client",
+                )
+            if code in ("API_KEY_REQUIRED", "API_KEY_INVALID"):
+                return SubmissionResult(
+                    status=SubmissionStatus.UNAUTHORIZED,
+                    message="Legacy API key authentication rejected - use a signed client",
+                )
             return SubmissionResult(
-                status=SubmissionStatus.SIGNATURE_ERROR,
-                message="Signature verification failed - please update the app",
+                status=SubmissionStatus.UNAUTHORIZED,
+                message="Submission unauthorized - server did not confirm a signature error",
             )
         if response.status_code == 409:
-            error_data = response.json()
             error_msg = error_data.get("error", "Conflict")
-            if "nonce" in error_msg.lower() or "replay" in error_msg.lower():
+            if error_data.get("code") == "NONCE_REUSED" or (
+                isinstance(error_msg, str) and ("nonce" in error_msg.lower() or "replay" in error_msg.lower())
+            ):
                 return SubmissionResult(
                     status=SubmissionStatus.REPLAY_REJECTED,
                     message="Replay attack detected - submission rejected",
@@ -473,7 +546,6 @@ class APIClient:
                 message="Too many submissions - please wait",
             )
         if response.status_code == 422:
-            error_data = response.json()
             error_msg = error_data.get("error", "Plausibility check failed")
             log_debug(
                 Component.API,
@@ -486,7 +558,6 @@ class APIClient:
                 message=f"Lap rejected: {error_msg}",
             )
         if response.status_code == 400:
-            error_data = response.json()
             error_msg = error_data.get("error", "Validation error")
             log_debug(
                 Component.API,

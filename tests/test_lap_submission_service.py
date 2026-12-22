@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.core.api_client import SubmissionStatus
+from src.core.api_client import SubmissionResult, SubmissionStatus
 from src.ui.components.lap_card import LapCardStatus
 from src.ui.services.lap_submission_service import LapSubmissionService
 
@@ -64,6 +64,36 @@ async def test_submit_lap_invalid_maps_to_invalid_status():
     )
 
     card.update_status.assert_any_call(LapCardStatus.INVALID, "invalid")
+
+
+@pytest.mark.asyncio
+async def test_submit_lap_shows_server_diagnostics_on_failed_card():
+    api_client = MagicMock()
+    api_client.submit_lap = AsyncMock(
+        return_value=SubmissionResult(
+            status=SubmissionStatus.SIGNATURE_ERROR,
+            message="Invalid signature - check client signing secret and build",
+            http_status=401,
+            server_code="SIGNATURE_INVALID",
+        )
+    )
+    card = MagicMock()
+
+    await LapSubmissionService().submit_lap(
+        api_client=api_client,
+        config=SimpleNamespace(submit_invalid_laps=False, server_url="https://simlaps.racing"),
+        card=card,
+        session=SimpleNamespace(track="Suzuka", player_id="steam123", player_name="Driver"),
+        lap=SimpleNamespace(lap_time_str="2:36.213", is_valid=True),
+        history_entry=SimpleNamespace(was_submitted=False),
+        pb_was_new=False,
+        post_to_discord=AsyncMock(),
+    )
+
+    card.update_status.assert_any_call(
+        LapCardStatus.FAILED,
+        "HTTP 401, code SIGNATURE_INVALID - Invalid signature - check client signing secret and build",
+    )
 
 
 @pytest.mark.asyncio

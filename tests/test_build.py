@@ -91,6 +91,47 @@ def test_build_command_uses_repository_cwd_and_absolute_paths(tmp_path, build_mo
     assert str(build_module.BUILD_DIR) in command
     assert not any(".env" in str(argument) for argument in command)
     assert "_embedded_secret" in command
+    assert "simlaps-diagnostic.marker" not in " ".join(str(part) for part in command)
+
+
+def test_diagnostic_build_bundles_marker(tmp_path, build_module, monkeypatch):
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return type("FailedBuild", (), {"returncode": 1, "stderr": "", "stdout": ""})()
+
+    monkeypatch.setattr(build_module, "get_venv_executable", lambda _: "pyinstaller")
+    monkeypatch.setattr(build_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(build_module, "BUILD_DIR", tmp_path / "build")
+    monkeypatch.setattr(build_module, "SECRET_STAGE_DIR", tmp_path / "secret_stage")
+
+    assert build_module.build_executable(diagnostic=True) is False
+
+    marker = tmp_path / "build" / "simlaps-diagnostic.marker"
+    assert marker.is_file()
+    assert f"{marker};." in commands[0]
+
+
+def test_obfuscated_build_uses_staged_package_entry(tmp_path, build_module, monkeypatch):
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return type("FailedBuild", (), {"returncode": 1, "stderr": "", "stdout": ""})()
+
+    staged_root = tmp_path / "obfuscated"
+    staged_entry = staged_root / "src" / "main.py"
+    staged_entry.parent.mkdir(parents=True)
+    staged_entry.write_text("# staged", encoding="ascii")
+    monkeypatch.setattr(build_module, "OBFUSCATED_DIR", staged_root)
+    monkeypatch.setattr(build_module, "get_venv_executable", lambda _: "pyinstaller")
+    monkeypatch.setattr(build_module.subprocess, "run", fake_run)
+
+    assert build_module.build_executable() is False
+    assert str(staged_entry) in commands[0]
+    assert str(staged_root) in commands[0]
+    assert str(build_module.ENTRY_POINT) not in commands[0]
 
 
 def test_clean_unlinks_redirected_artifact_without_deleting_target(tmp_path, build_module, monkeypatch):
